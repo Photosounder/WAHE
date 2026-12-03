@@ -817,8 +817,229 @@ static void wahe_join_translated_threads(wahe_module_t *ctx)
 	}
 }
 
+// Threads of native modules: OS threads calling the module's module_thread_entry() directly in the shared process memory
+
+typedef struct wahe_native_thread_t
+{
+	wahe_module_t *module;
+	size_t thread_id;
+	char *message, *reply;
+	void *thread_handle;
+	int creating, joining;
+	struct wahe_native_thread_t *next;
+} wahe_native_thread_t;
+
+static _Thread_local wahe_native_thread_t *wahe_cur_native_thread = NULL;
+
+#ifdef _WIN32
+static unsigned __stdcall wahe_native_thread_main(void *argument)
+#else
+static void *wahe_native_thread_main(void *argument)
+#endif
+{
+	// Run the entry with the message as a plain pointer, keeping a copy of the reply for the join
+	wahe_native_thread_t *thread = argument;
+	wahe_cur_native_thread = thread;
+	wahe_cur_chain = NULL;
+	char *reply = call_module_func_on_runner(thread->module, 0, (size_t) thread->message, WAHE_FUNC_THREAD_ENTRY, 0);
+	if (reply)
+		thread->reply = make_string_copy(reply);
+	wahe_cur_native_thread = NULL;
+	return 0;
+}
+
+static void wahe_free_native_thread(wahe_native_thread_t *thread)
+{
+	free(thread->message);
+	free(thread->reply);
+	free(thread);
+}
+
+static void wahe_unlink_native_thread(wahe_module_t *ctx, wahe_native_thread_t *thread)
+{
+	// Remove the record from the module's list under its lock
+	rl_mutex_lock(&ctx->mutex);
+	wahe_native_thread_t **link = (wahe_native_thread_t **) &ctx->native_threads;
+	while (*link && *link != thread)
+		link = &(*link)->next;
+	if (*link)
+		*link = thread->next;
+	rl_mutex_unlock(&ctx->mutex);
+}
+
+static size_t wahe_create_native_thread(wahe_module_t *ctx, size_t stack_size, const char *message, const char **failure)
+{
+	*failure = "requires a native module exporting module_thread_entry";
+	if (!ctx->valid || ctx->type != WAHE_MODULE_NATIVE || ctx->dl_func[WAHE_FUNC_THREAD_ENTRY] == NULL)
+		return 0;
+
+	// Native code needs more stack than a Wasm module's linear-memory stack, so small requests are raised
+	if (stack_size < 256 << 10)
+		stack_size = 256 << 10;
+
+	wahe_native_thread_t *thread = calloc(1, sizeof(wahe_native_thread_t));
+	*failure = "thread record allocation failed";
+	if (thread == NULL)
+		return 0;
+	thread->module = ctx;
+	thread->message = make_string_copy(message);
+	thread->creating = 1;
+
+	// Publish the record unless the module is shutting down
+	rl_mutex_lock(&ctx->mutex);
+	*failure = "module is shutting down";
+	if (ctx->native_threads_stopping || thread->message == NULL)
+	{
+		rl_mutex_unlock(&ctx->mutex);
+		wahe_free_native_thread(thread);
+		return 0;
+	}
+	thread->thread_id = ++ctx->native_next_thread_id;
+	thread->next = ctx->native_threads;
+	ctx->native_threads = thread;
+	rl_mutex_unlock(&ctx->mutex);
+
+	// Start the OS thread with the requested stack
+	int started;
+	#ifdef _WIN32
+	thread->thread_handle = (void *) _beginthreadex(NULL, (unsigned) stack_size, wahe_native_thread_main, thread, 0, NULL);
+	started = thread->thread_handle != NULL;
+	#else
+	pthread_t *handle = malloc(sizeof(*handle));
+	pthread_attr_t attr;
+	started = handle && pthread_attr_init(&attr) == 0;
+	if (started)
+	{
+		pthread_attr_setstacksize(&attr, stack_size);
+		started = pthread_create(handle, &attr, wahe_native_thread_main, thread) == 0;
+		pthread_attr_destroy(&attr);
+	}
+	if (started)
+		thread->thread_handle = handle;
+	else
+		free(handle);
+	#endif
+	if (!started)
+	{
+		*failure = "OS thread creation failed";
+		wahe_unlink_native_thread(ctx, thread);
+		wahe_free_native_thread(thread);
+		return 0;
+	}
+
+	// Make the thread joinable only once it exists
+	size_t id = thread->thread_id;
+	rl_mutex_lock(&ctx->mutex);
+	thread->creating = 0;
+	rl_mutex_unlock(&ctx->mutex);
+	return id;
+}
+
+static int wahe_join_native_thread(wahe_module_t *ctx, size_t id, char **reply, const char **failure)
+{
+	// Claim the thread once, refusing a thread joining itself
+	*failure = "unknown thread ID or thread already being joined";
+	*reply = NULL;
+	rl_mutex_lock(&ctx->mutex);
+	wahe_native_thread_t *thread = ctx->native_threads;
+	while (thread && (thread->thread_id != id || thread->creating || thread->joining))
+		thread = thread->next;
+	if (thread && thread == wahe_cur_native_thread)
+	{
+		*failure = "a thread cannot join itself";
+		thread = NULL;
+	}
+	if (thread)
+		thread->joining = 1;
+	rl_mutex_unlock(&ctx->mutex);
+	if (thread == NULL)
+		return 0;
+
+	// Wait without holding the module lock
+	#ifdef _WIN32
+	int joined = WaitForSingleObject(thread->thread_handle, INFINITE) == WAIT_OBJECT_0;
+	if (joined)
+		CloseHandle(thread->thread_handle);
+	#else
+	int joined = pthread_join(*(pthread_t *) thread->thread_handle, NULL) == 0;
+	if (joined)
+		free(thread->thread_handle);
+	#endif
+	if (!joined)
+	{
+		rl_mutex_lock(&ctx->mutex);
+		thread->joining = 0;
+		rl_mutex_unlock(&ctx->mutex);
+		*failure = "OS thread join failed";
+		return 0;
+	}
+
+	// Hand over the reply and release the record
+	*reply = thread->reply;
+	thread->reply = NULL;
+	wahe_unlink_native_thread(ctx, thread);
+	wahe_free_native_thread(thread);
+	return 1;
+}
+
+static size_t wahe_native_thread_id(wahe_module_t *ctx)
+{
+	// The created thread running on this OS thread, 0 elsewhere
+	return wahe_cur_native_thread && wahe_cur_native_thread->module == ctx ? wahe_cur_native_thread->thread_id : 0;
+}
+
+static void wahe_join_native_threads(wahe_module_t *ctx)
+{
+	// Refuse new threads, then ask the running ones to stop
+	if (wahe_native_thread_id(ctx))
+	{
+		fprintf_rl(stderr, "Cannot shut down threads of module %s from one of its workers\n", ctx->module_name);
+		return;
+	}
+	rl_mutex_lock(&ctx->mutex);
+	ctx->native_threads_stopping = 1;
+	int notify = ctx->native_threads != NULL;
+	rl_mutex_unlock(&ctx->mutex);
+	if (notify && ctx->dl_func[WAHE_FUNC_INPUT])
+		wahe_send_input(ctx, "Stop threads");
+
+	for (;;)
+	{
+		// Join each unclaimed thread, letting joins in progress finish
+		size_t id = 0;
+		int remaining;
+		rl_mutex_lock(&ctx->mutex);
+		remaining = ctx->native_threads != NULL;
+		for (wahe_native_thread_t *t = ctx->native_threads; t; t = t->next)
+			if (!t->creating && !t->joining)
+				id = t->thread_id;
+		rl_mutex_unlock(&ctx->mutex);
+		if (!remaining)
+			return;
+		char *reply = NULL;
+		const char *failure;
+		if (id && wahe_join_native_thread(ctx, id, &reply, &failure))
+			free(reply);
+		else
+		{
+			#ifdef _WIN32
+			Sleep(1);
+			#else
+			usleep(1000);
+			#endif
+		}
+	}
+}
+
 void wahe_module_join_threads(wahe_module_t *ctx)
 {
+	// Native modules' threads are plain OS threads
+	if (ctx && ctx->type == WAHE_MODULE_NATIVE)
+	{
+		wahe_join_native_threads(ctx);
+		return;
+	}
+
 	// Translated modules manage their own workers whatever runtime the host has
 	if (ctx && ctx->type == WAHE_MODULE_WASM_TO_NATIVE && ctx->wasm_decomp_runner)
 	{

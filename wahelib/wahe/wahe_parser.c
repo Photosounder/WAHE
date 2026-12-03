@@ -202,14 +202,19 @@ void wahe_file_parse(wahe_group_t *group, char *filepath, buffer_t *err_log)
 			}
 			group->module_count = is + 1;
 
-			// Load module
-			if (check_file_is_readable(module_path))
-				wahe_module_init_with_backend(group, is, &group->module[is], module_path, runner_count, backend);
-			else
+			// Load module from its own path, else relative to the .wahe file, else by name for the dynamic loader to search
+			char *actual_path = NULL;
+			if (!check_file_is_readable(module_path) && dir_path)
 			{
-				char *actual_path = append_name_to_path(NULL, dir_path, module_path);
-				wahe_module_init_with_backend(group, is, &group->module[is], actual_path, runner_count, backend);
+				actual_path = append_name_to_path(NULL, dir_path, module_path);
+				if (actual_path && !check_file_is_readable(actual_path))
+				{
+					free(actual_path);
+					actual_path = NULL;
+				}
 			}
+			wahe_module_init_with_backend(group, is, &group->module[is], actual_path ? actual_path : module_path, runner_count, backend);
+			free(actual_path);
 			free(module_path);
 
 			// Store instance name

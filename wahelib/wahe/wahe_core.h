@@ -164,6 +164,11 @@ struct wahe_module_t
 	void (*wasm_decomp_instance_leave)(void *previous);
 	void (*wasm_decomp_instance_destroy)(void *instance);
 	void *(*wasm_decomp_instance_global_address)(void *instance, size_t index);
+
+	// Threads created by native modules (wahe_native_thread_t list)
+	void *native_threads;
+	size_t native_next_thread_id;
+	int native_threads_stopping;
 };
 
 typedef struct
@@ -245,6 +250,8 @@ typedef struct
 
 	uint8_t *cita_index;
 	size_t cita_index_size;
+
+	volatile int quit_requested;	// set by the Quit host command, hosts end their main loop once it's set
 } wahe_group_t;
 
 extern _Thread_local wahe_chain_t *wahe_cur_chain;

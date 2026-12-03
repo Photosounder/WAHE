@@ -75,6 +75,10 @@ Release and clear `processor_reply` during `Deinit` as well. Do not free it imme
 
 The ownership regression test can be run with `bash tests/run_message_ownership.sh`. It checks borrowed callback results, caller-owned command copies, temporary-input cleanup, different module allocators, command processors and execution chains. On Windows, an optional miniaudio DLL path also checks a real borrowed native response without starting an audio device or opening a window.
 
+== Quitting the host
+
+A module asks the host to quit with the `Quit` host command, for instance when its own Quit button is pressed or when its window is closed. wahelib sets `quit_requested` in the module's `wahe_group_t` and replies `Quitting`. The host is expected to stop executing chains once it sees that flag, after the current chain execution, and then send `Deinit` to the modules as it does when stopped any other way. The WAHE host lite does this.
+
 == Selecting a WebAssembly runtime
 
 Define `WAHE_WASMTIME` to build the Wasmtime backend or `WAHE_WAMR` to build the WAMR backend. The two definitions are mutually exclusive. A WAMR build must make `wasm_export.h` available and link the WAMR runtime library.

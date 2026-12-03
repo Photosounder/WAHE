@@ -174,7 +174,7 @@ static enum wahe_host_cmd_result wahe_hcmd_copy(wahe_module_t *ctx, const char *
 	// Extract the copy range and destination
 	size_t src_addr = 0, copy_size = 0, dst_addr = 0;
 	int end = 0;
-	sscanf(*line, "Copy %zi bytes at %zi to %zi%n", &copy_size, &src_addr, &dst_addr, &end);
+	sscanf(*line, "Copy %zu bytes at %zx to %zx%n", &copy_size, &src_addr, &dst_addr, &end);
 	if (end == 0)
 		return WAHE_HOST_CMD_NOT_HANDLED;
 
@@ -337,7 +337,7 @@ static enum wahe_host_cmd_result wahe_hcmd_save_raw_file(wahe_module_t *ctx, con
 	// Extract the requested path and module data range
 	int path_start = 0, path_end = 0, end = 0;
 	size_t data_addr = 0, data_size = 0;
-	sscanf(*line, "Save raw file to path %n%*[^\n]%n\nData location: %zi bytes at %zi%n", &path_start, &path_end, &data_size, &data_addr, &end);
+	sscanf(*line, "Save raw file to path %n%*[^\n]%n\nData location: %zu bytes at %zx%n", &path_start, &path_end, &data_size, &data_addr, &end);
 	if (data_addr == 0 || end == 0 || !wahe_hcmd_ends_at(*line, end))
 		return WAHE_HOST_CMD_NOT_HANDLED;
 
@@ -365,6 +365,19 @@ static enum wahe_host_cmd_result wahe_hcmd_get_raw_time(wahe_module_t *ctx, cons
 
 	// Return the current high-resolution time
 	*return_msg_addr = module_sprintf_alloc(ctx, "Raw time %.17g seconds", get_time_hr());
+	return WAHE_HOST_CMD_HANDLED;
+}
+
+static enum wahe_host_cmd_result wahe_hcmd_quit(wahe_module_t *ctx, const char **line, size_t *return_msg_addr)
+{
+	// Accept only the bare command so longer commands starting with Quit stay with whoever registered them
+	if ((*line)[4] != '\0' && (*line)[4] != '\n' && (*line)[4] != '\r')
+		return WAHE_HOST_CMD_NOT_HANDLED;
+
+	// Ask the host to end its main loop, it then deinitialises the modules as usual
+	((wahe_group_t *) ctx->parent_group)->quit_requested = 1;
+	fprintf_rl(stdout, "Module %s asked the host to quit\n", ctx->module_name);
+	*return_msg_addr = module_sprintf_alloc(ctx, "Quitting");
 	return WAHE_HOST_CMD_HANDLED;
 }
 
@@ -469,6 +482,8 @@ static enum wahe_host_cmd_result wahe_hcmd_thread_create(wahe_module_t *ctx, con
 					message++;
 				if (ctx->type == WAHE_MODULE_WASM_TO_NATIVE)
 					id = wahe_create_translated_thread(ctx, (size_t) bytes, message, &failure);
+				else if (ctx->type == WAHE_MODULE_NATIVE)
+					id = wahe_create_native_thread(ctx, (size_t) bytes, message, &failure);
 				else
 				{
 					#if defined(WAHE_WASMTIME) || defined(WAHE_WAMR)
@@ -495,9 +510,11 @@ static enum wahe_host_cmd_result wahe_hcmd_thread_join(wahe_module_t *ctx, const
 	sscanf(*line, "Join thread ID %zu%n", &id, &end);
 	if (end && wahe_hcmd_ends_at(*line, end))
 	{
-		// Reject native callers without accessing a WebAssembly runner registry
+		// Join through the registry of the module's kind of threads
 		if (ctx->type == WAHE_MODULE_WASM_TO_NATIVE)
 			joined = wahe_join_translated_thread(ctx, id, &reply, &failure);
+		else if (ctx->type == WAHE_MODULE_NATIVE)
+			joined = wahe_join_native_thread(ctx, id, &reply, &failure);
 		else
 		#if defined(WAHE_WASMTIME) || defined(WAHE_WAMR)
 		if (ctx->type == WAHE_MODULE_WASMTIME || ctx->type == WAHE_MODULE_WAMR)
@@ -520,6 +537,8 @@ static enum wahe_host_cmd_result wahe_hcmd_get_thread_id(wahe_module_t *ctx, con
 	if (!wahe_hcmd_ends_at(*line, sizeof("Get thread ID")-1))
 		return WAHE_HOST_CMD_NOT_HANDLED;
 	size_t id = wahe_translated_thread_id(ctx);
+	if (ctx->type == WAHE_MODULE_NATIVE)
+		id = wahe_native_thread_id(ctx);
 	#ifdef WAHE_WASMTIME
 	if (wahe_cur_wasmtime_runner && wahe_cur_wasmtime_runner->module == ctx)
 		id = wahe_cur_wasmtime_runner->thread_id;
@@ -566,6 +585,7 @@ void wahe_register_host_commands(wahe_group_t *group)
 		{"Save raw file to path", wahe_hcmd_save_raw_file},
 		{"Get raw time", wahe_hcmd_get_raw_time},
 		{"Benchmark", wahe_hcmd_benchmark},
+		{"Quit", wahe_hcmd_quit},
 		{"Print", wahe_hcmd_print},
 		{"Register command", wahe_hcmd_change_command_registration},
 		{"Unregister command", wahe_hcmd_change_command_registration}

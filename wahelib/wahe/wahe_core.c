@@ -2369,26 +2369,19 @@ size_t wahe_copy_message_between_modules_on_runner(wahe_module_t *src_module, co
 		}
 
 		const char *address_start = size_end + sizeof(bytes_at) - 1;
-		if ((*address_start < '0' || *address_start > '9') && *address_start != '-')
+		char c = *address_start;
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
 		{
 			fprintf_rl(stderr, "Cannot transfer a location descriptor without a numeric address near \"%s\"\n", prefix);
 			free(location);
 			return 0;
 		}
 
-		// Parse the base-detected address accepted by the established %zi format
+		// Parse the address as unsigned hexadecimal, the 0x prefix being optional
 		errno = 0;
 		char *address_end = NULL;
-		uintmax_t parsed_address = 0;
-		if (*address_start == '-')
-		{
-			intmax_t signed_address = strtoimax(address_start, &address_end, 0);
-			parsed_address = (size_t) signed_address;
-		}
-		else
-			parsed_address = strtoumax(address_start, &address_end, 0);
-		if (errno == ERANGE || parsed_address > SIZE_MAX || address_end == address_start ||
-			(*address_start == '-' && address_end == address_start + 1))
+		uintmax_t parsed_address = strtoumax(address_start, &address_end, 16);
+		if (errno == ERANGE || parsed_address > SIZE_MAX || address_end == address_start)
 		{
 			fprintf_rl(stderr, "Cannot transfer a message containing an invalid location address near \"%s\"\n", prefix);
 			free(location);
@@ -2519,14 +2512,9 @@ size_t wahe_copy_message_between_modules_on_runner(wahe_module_t *src_module, co
 		memcpy(&dst_memory[write_pos], &src_message[read_pos], unchanged_len);
 		write_pos += unchanged_len;
 
-		int address_len;
-		const size_t host_address_bit = (size_t) 1 << (sizeof(size_t) * CHAR_BIT - 1);
-		if (location[i].dst_addr & host_address_bit)
-			address_len = snprintf((char *) &dst_memory[write_pos], message_capacity - write_pos,
-				"%" PRIdMAX, (intmax_t) location[i].dst_addr);
-		else
-			address_len = snprintf((char *) &dst_memory[write_pos], message_capacity - write_pos,
-				"%#zx", location[i].dst_addr);
+		// Addresses are written as unsigned hexadecimal, including those with the top bit set (Wasm64 host addresses, tagged ARM64 pointers)
+		int address_len = snprintf((char *) &dst_memory[write_pos], message_capacity - write_pos,
+			"%#zx", location[i].dst_addr);
 		if (address_len < 0 || (size_t) address_len >= message_capacity - write_pos)
 		{
 			fprintf_rl(stderr, "Cannot format a rewritten location address for module %s\n", dst_module->module_name);
