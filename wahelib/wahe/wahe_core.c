@@ -2165,7 +2165,9 @@ static int wahe_measure_transfer_message(wahe_module_t *src_module, const char *
 		}
 
 		// Messages from the runtime part of a translated module, such as its trap reports, are host strings outside its whole reservation, which Wasm addresses can't reach
-		uintptr_t translated_reach = (uintptr_t) MAXN(src_module->memory_reserve_size, ((size_t) 1 << 33) + 65536);
+		// (a 32-bit index plus a 32-bit offset, 8 GB and 64 kB from its start, the whole address space of a 32-bit process)
+		uint64_t reach = MAXN((uint64_t) src_module->memory_reserve_size, ((uint64_t) 1 << 33) + 65536);
+		uintptr_t translated_reach = reach > UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t) reach;
 		int translated_runtime_message = src_module->type == WAHE_MODULE_WASM_TO_NATIVE && src_module->memory_bits == 32 &&
 			(message_start < memory_start || message_start - memory_start >= translated_reach);
 
