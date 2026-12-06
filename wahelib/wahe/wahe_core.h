@@ -252,6 +252,8 @@ typedef struct
 	size_t cita_index_size;
 
 	volatile int quit_requested;	// set by the Quit host command, hosts end their main loop once it's set
+	wahe_module_t *main_chain_runner;	// a module that runs the main chain itself (Run main chain myself), which the host
+					// then gives a turn (its input "Main chain turn") instead of running the main chain
 } wahe_group_t;
 
 extern _Thread_local wahe_chain_t *wahe_cur_chain;

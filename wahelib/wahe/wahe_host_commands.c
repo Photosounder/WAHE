@@ -368,6 +368,18 @@ static enum wahe_host_cmd_result wahe_hcmd_get_raw_time(wahe_module_t *ctx, cons
 	return WAHE_HOST_CMD_HANDLED;
 }
 
+static enum wahe_host_cmd_result wahe_hcmd_run_main_chain_myself(wahe_module_t *ctx, const char **line, size_t *return_msg_addr)
+{
+	(void) line;
+
+	// The module runs the main chain (with Run chain main) in turns the host gives it instead of running the chain, so that it can
+	// do something outside the chain first and run the chain while that's held up, such as a window module whose event handling
+	// Windows holds while the window is dragged
+	((wahe_group_t *) ctx->parent_group)->main_chain_runner = ctx;
+	*return_msg_addr = module_sprintf_alloc(ctx, "Main chain run by module");
+	return WAHE_HOST_CMD_HANDLED;
+}
+
 static enum wahe_host_cmd_result wahe_hcmd_quit(wahe_module_t *ctx, const char **line, size_t *return_msg_addr)
 {
 	// Accept only the bare command so longer commands starting with Quit stay with whoever registered them
@@ -569,6 +581,7 @@ void wahe_register_host_commands(wahe_group_t *group)
 		{"Enlarge memory to", wahe_hcmd_enlarge_memory},
 		{"Shrink memory to", wahe_hcmd_shrink_memory},
 		{"Run chain", wahe_hcmd_run_chain},
+		{"Run main chain myself", wahe_hcmd_run_main_chain_myself},
 		{"Create thread with", wahe_hcmd_thread_create},
 		{"Join thread ID", wahe_hcmd_thread_join},
 		{"Get thread ID", wahe_hcmd_get_thread_id},
